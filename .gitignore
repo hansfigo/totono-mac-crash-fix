@@ -11,3 +11,6 @@ build-win32/
 backups/
 
 .DS_Store
+
+# Binary-patched DLL output (derived from stock)
+out/

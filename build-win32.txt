@@ -1,0 +1,24 @@
+# i686 (32-bit) Windows cross file for building DXVK with a modern mingw GCC.
+# GCC 16 no longer transitively includes <cstdint>, so force-include it (and
+# <stdint.h> for C) to fix DXVK 1.10.3's "'uint32_t' has not been declared"
+# errors without touching upstream sources. werror off for the same reason.
+[binaries]
+c = 'i686-w64-mingw32-gcc'
+cpp = 'i686-w64-mingw32-g++'
+ar = 'i686-w64-mingw32-ar'
+strip = 'i686-w64-mingw32-strip'
+windres = 'i686-w64-mingw32-windres'
+
+[properties]
+needs_exe_wrapper = true
+
+[built-in options]
+c_args = ['-include', 'stdint.h']
+cpp_args = ['-include', 'cstdint']
+werror = false
+
+[host_machine]
+system = 'windows'
+cpu_family = 'x86'
+cpu = 'x86'
+endian = 'little'

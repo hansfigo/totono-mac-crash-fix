@@ -9,7 +9,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DXVK="$ROOT/dxvk"
 DXVK_TAG="v1.10.3"          # match the version BridgePlay ships (v1.10.3-async)
 BUILD="$ROOT/build-win32"
-CROSSFILE="$DXVK/build-win32.txt"
+# Our own cross file (force-includes <cstdint> for modern mingw GCC). Falls back
+# to DXVK's bundled one if ours is missing.
+CROSSFILE="$ROOT/build-win32.txt"
+[ -f "$CROSSFILE" ] || CROSSFILE="$DXVK/build-win32.txt"
 
 echo "== Totono Apple Silicon fix — DXVK build =="
 

@@ -1,0 +1,72 @@
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index 3dcad9b..34f5cc1 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -802,8 +802,22 @@ namespace dxvk {
+     InitReturnPtr(ppGeometryShader);
+     D3D11CommonShader module;
+ 
+-    if (!m_dxvkDevice->features().extTransformFeedback.transformFeedback)
+-      return DXGI_ERROR_INVALID_CALL;
++    // --- Totono Apple Silicon fix: graceful degradation ---
++    // Upstream DXVK returns DXGI_ERROR_INVALID_CALL here when the device lacks
++    // transform feedback (VK_EXT_transform_feedback). On Apple Silicon every
++    // path bottoms out on Metal, which has no geometry-shader stream output,
++    // so MoltenVK never advertises this feature. The returned error leaves
++    // *ppGeometryShader NULL; games that do not null-check (e.g. Totono's "God"
++    // scene) then dereference it and crash.
++    //
++    // Instead of failing, compile the geometry shader WITHOUT stream output and
++    // hand back a valid, non-null shader object. The stream-output effect is
++    // dropped (the captured vertices are never produced), but the game gets a
++    // usable pointer and the scene proceeds rather than crashing.
++    const bool hasXfb = m_dxvkDevice->features().extTransformFeedback.transformFeedback;
++
++    if (!hasXfb)
++      Logger::warn("D3D11: CreateGeometryShaderWithStreamOutput: transform feedback unsupported, compiling stub GS without stream output (Totono Apple Silicon fix)");
+ 
+     // Zero-init some counterss so that we can increment
+     // them while walking over the stream output entries
+@@ -842,7 +856,7 @@ namespace dxvk {
+     // Set stream to rasterize, if any
+     xfb.rasterizedStream = -1;
+     
+-    if (RasterizedStream != D3D11_SO_NO_RASTERIZED_STREAM)
++    if (RasterizedStream != D3D11_SO_NO_RASTERIZED_STREAM && hasXfb)
+       Logger::err("D3D11: CreateGeometryShaderWithStreamOutput: Rasterized stream not supported");
+     
+     // Compute hash from both the xfb info and the source
+@@ -869,8 +883,11 @@ namespace dxvk {
+     DxbcModuleInfo moduleInfo;
+     moduleInfo.options = m_dxbcOptions;
+     moduleInfo.tess    = nullptr;
+-    moduleInfo.xfb     = &xfb;
+-    
++    // Only attach stream-output info when the device can actually do it.
++    // Without transform feedback we still compile the GS body so the game
++    // receives a valid shader object (Totono Apple Silicon fix).
++    moduleInfo.xfb     = hasXfb ? &xfb : nullptr;
++
+     HRESULT hr = CreateShaderModule(&module,
+       DxvkShaderKey(VK_SHADER_STAGE_GEOMETRY_BIT, hash),
+       pShaderBytecode, BytecodeLength, pClassLinkage,
+@@ -878,15 +895,15 @@ namespace dxvk {
+ 
+     if (FAILED(hr))
+       return E_INVALIDARG;
+-    
++
+     if (!ppGeometryShader)
+       return S_FALSE;
+-    
++
+     *ppGeometryShader = ref(new D3D11GeometryShader(this, module));
+     return S_OK;
+   }
+-  
+-  
++
++
+   HRESULT STDMETHODCALLTYPE D3D11Device::CreatePixelShader(
+     const void*                       pShaderBytecode,
+           SIZE_T                      BytecodeLength,

@@ -1,8 +1,8 @@
 <div align="center">
 
-# Totono Apple Silicon fix
+# Totono on an Apple Silicon Mac — the BridgePlay crash fix
 
-**Getting YOU and ME and HER: A Love Story** (君と彼女と彼女の恋 / "Totono", Nitroplus) **to run on an Apple Silicon Mac** — fixing the hard crash at the "Call God" scene.
+**Fixing the hard crash at the "Call God" scene** when running **YOU and ME and HER: A Love Story** (君と彼女と彼女の恋 / "Totono", Nitroplus) on an Apple Silicon Mac.
 
 <img src="assets/trap-caught-a-mouse.gif" width="470" alt="Aoi: my trap caught a mouse!... wat the... — Miyuki: squeak, squeaks">
 
@@ -10,10 +10,13 @@
 
 </div>
 
----
+> **This is not a native port.** The game is a 32-bit **Windows** binary. It runs
+> under **[BridgePlay](https://www.bridgeplay.app/)** (CrossOver / WineCX 11.17)
+> on top of **Rosetta 2** — nothing here is native Apple Silicon code. This repo
+> only fixes the one scene that crashes. The fix is Wine-specific (it applies to
+> any CrossOver / Wine / Proton setup that hits this FAudio crash), not Mac-magic.
 
-The game is a 32-bit **Windows** visual novel. On an ARM Mac it runs through
-several layers of translation:
+The game runs through several layers of translation:
 
 ```
 totono_Steam.exe (x86 Windows PE)

@@ -1,327 +1,377 @@
-# Totono di Apple Silicon — Catatan Perjalanan Debug
+# Totono on Apple Silicon — debugging journey
 
-Dokumen ini merekam seluruh perjalanan menjalankan **YOU and ME and HER: A Love Story**
-(君と彼女と彼女の恋。 / "Totono", Nitroplus) di MacBook Pro M5 (macOS 27, Apple
-Silicon) lewat **BridgePlay** — dari pasang patch 18+, lewat berbagai teori yang
-ternyata salah, sampai akhirnya menemukan biang crash yang sebenarnya.
+This document records the whole journey of getting **YOU and ME and HER: A Love
+Story** (君と彼女と彼女の恋 / "Totono", Nitroplus) running on a MacBook Pro M5
+(macOS 27, Apple Silicon) through **BridgePlay** — from applying the 18+ restore
+patch, through several theories that turned out to be wrong, to finally finding
+the real cause of the crash.
 
-Ditulis sebagai catatan teknik + "labor of love" buat VN ini.
+Written as an engineering log and as a labor of love for this VN.
 
 ---
 
 ## TL;DR
 
-- Game jalan mulus berjam-jam di Mac via BridgePlay, **kecuali** crash konsisten
-  di satu scene (scene Aoi "God", pas langit balik normal setelah pilih *stop her*).
-- Selama berhari-hari crash ini **disangka** masalah GPU: *geometry shader stream
-  output / transform feedback* yang Metal nggak punya. Dibangun patch DXVK lengkap
-  buat itu. **Itu ternyata red herring.**
-- **Breakthrough:** ambil *module map* Wine (`WINEDEBUG=+loaddll`) → petakan alamat
-  crash → crash-nya **bukan di grafis sama sekali**, tapi di **`xaudio2_7.dll`**,
-  tepatnya fungsi **`FAudio_INTERNAL_Convert_S16_To_F32_SSE2`** (konversi sampel
-  audio 16-bit → float32). Loop konversinya nulis melewati ujung buffer tujuan →
-  write page fault.
-- Artinya: ini **bug subsistem AUDIO (FAudio)**, bukan keterbatasan Metal. Jauh
-  lebih bisa diperbaiki secara prinsip.
+- The game runs smoothly for hours on the Mac via BridgePlay, **except** for a
+  consistent crash at one scene (the Aoi "Call God" scene, right as the sky
+  returns to normal after you pick *stop her*).
+- For days the crash was **assumed** to be a GPU problem: *geometry shader stream
+  output / transform feedback*, which Metal doesn't have. A full DXVK patch was
+  built for it. **That was a red herring.**
+- **Breakthrough:** take Wine's *module map* (`WINEDEBUG=+loaddll`) → map the
+  crash address → the crash is **not in graphics at all**, it's in
+  **`xaudio2_7.dll`**, specifically **`FAudio_INTERNAL_Convert_S16_To_F32_SSE2`**
+  (16-bit → float32 audio sample conversion). Its conversion loop writes past the
+  end of the destination buffer → write page fault.
+- So this is an **AUDIO subsystem (FAudio) bug**, not a Metal limitation — far
+  more fixable in principle.
+- **Resolution:** replace Wine's builtin FAudio with genuine Microsoft XAudio2 /
+  XACT (the macOS equivalent of `winetricks xact`). FAudio leaves the audio path,
+  the bug can't fire, the scene plays. See [Act 8](#act-8--solved).
 
 ---
 
-## Babak 1 — Pasang patch 18+ (restore/uncut)
+## Act 1 — Apply the 18+ (restore/uncut) patch
 
-Tujuan awal: pasang restore patch 18+/DLC ke versi Steam (all-ages) di Mac.
+Initial goal: apply the 18+/DLC restore patch to the Steam (all-ages) version on
+the Mac.
 
-- Patch berupa installer `.exe` (Visual Patch, self-locating).
-- VMware Fusion di Apple Silicon **nggak dukung Shared Folders** (HGFS) buat guest
-  Windows ARM — nggak ada panel "Sharing".
-- Solusi: transfer lewat **SMB / File Sharing over NAT** (Mac di `192.168.141.1`),
-  jalankan installer di Windows VM, salin file hasil patch balik ke Mac.
-- Dibikin **backup zip reusable** (bukan .exe) biar reproduksi gampang: berisi
-  `patch/_base.npk` (uncut, 624 MB), `script.npk`, `system.npk`, `Totono_Manual.pdf`,
-  checksum SHA-256, plus `apply-to-steam.command`.
-- Diterapkan ke folder Steam asli, hash diverifikasi cocok. ✅
+- The patch is an `.exe` installer (Visual Patch, self-locating).
+- VMware Fusion on Apple Silicon **doesn't support Shared Folders** (HGFS) for a
+  Windows-on-ARM guest — there's no "Sharing" panel.
+- Workaround: transfer via **SMB / File Sharing over NAT** (Mac at
+  `192.168.141.1`), run the installer in the Windows VM, copy the patched files
+  back to the Mac.
+- Made a **reusable backup zip** (not the .exe) for easy reproduction: contains
+  `patch/_base.npk` (uncut, 624 MB), `script.npk`, `system.npk`,
+  `Totono_Manual.pdf`, SHA-256 checksums, plus `apply-to-steam.command`.
+- Applied to the real Steam folder, hashes verified. ✅
 
-Pelajaran: file game di library Steam Mac itu **binary Windows** (dijalankan Proton-
-style oleh BridgePlay), jadi patch `.npk` bersifat data lintas-platform.
+Lesson: the game files in the Mac Steam library are **Windows binaries** (run
+Proton-style by BridgePlay), so the `.npk` patch is cross-platform data.
 
-## Babak 2 — Scene "God" crash: era tebak-tebakan
+## Act 2 — The "Call God" crash: the guessing era
 
-Game jalan, tapi crash di scene spesifik:
+The game runs, but crashes at one specific scene:
 
 ```
 wine: Unhandled page fault on write access to 0F8D5D14 at address 761BC94E
 ```
 
-- Ganti-ganti backend BridgePlay (`BACKEND=dxvk` / `dxmt` / `wined3d` / `d3dmetal`)
-  di `gamefixes/1293820.conf`. Semua tetap crash di titik yang sama.
-- Log DXVK nampilin:
+- Swapped BridgePlay backends (`BACKEND=dxvk` / `dxmt` / `wined3d` / `d3dmetal`)
+  in `gamefixes/1293820.conf`. All crash at the same point.
+- The DXVK log shows:
   `CreateGeometryShaderWithStreamOutput: Transform feedback not supported by device`
-  dan `Metal does not support disabling primitive restart`.
-- **Hipotesis (yang ternyata salah):** scene ini pakai *geometry shader with stream
-  output* (transform feedback) buat efek warp langit. Metal **memang** nggak punya
-  geometry shader stage maupun transform feedback (by design) — jadi disimpulkan
-  inilah akar crash-nya.
+  and `Metal does not support disabling primitive restart`.
+- **Hypothesis (later proven wrong):** the scene uses a *geometry shader with
+  stream output* (transform feedback) for the sky-warp effect. Metal indeed has
+  neither a geometry-shader stage nor transform feedback (by design) — so this
+  was assumed to be the crash's root cause.
 
-## Babak 3 — Membangun patch DXVK (usaha besar di jalur yang salah)
+## Act 3 — Building a DXVK patch (a big effort down the wrong path)
 
-Mengejar hipotesis transform feedback, dibangun proyek patch DXVK "graceful
-degradation":
+Chasing the transform-feedback hypothesis, a "graceful degradation" DXVK patch
+was built:
 
-1. **Patch source DXVK 1.10.3** — ubah `CreateGeometryShaderWithStreamOutput` biar
-   mengembalikan geometry shader stub yang valid (tanpa stream output) daripada
-   `DXGI_ERROR_INVALID_CALL` + null, supaya game nggak null-deref.
-2. **Build cross i686** (meson + mingw-w64 GCC 16). Sempat ketemu masalah GCC 16
-   drop `<cstdint>` implicit → diakali cross-file yang force-include `<cstdint>`.
-3. Build sukses, tapi **DXVK vanilla gagal bikin D3D11 device** di MoltenVK
-   BridgePlay (gagal semua feature level) — karena nggak punya patch macOS privat
-   BridgePlay. Launch jadi crash.
-4. **Pivot ke binary patch**: bedah `d3d11.dll` stock BridgePlay (masih ada COFF
-   symbol table!), temukan fungsi target via disasm, patch 2 byte-site:
-   - NOP cabang error transform-feedback.
-   - Paksa `moduleInfo.xfb = null`.
-   Teknik ini rapi dan **secara mekanis berhasil** (DLL patched ke-load, device
-   kebikin, game render).
+1. **Patch DXVK 1.10.3 source** — make `CreateGeometryShaderWithStreamOutput`
+   return a valid stub geometry shader (no stream output) instead of
+   `DXGI_ERROR_INVALID_CALL` + null, so the game doesn't null-deref.
+2. **Cross-build i686** (meson + mingw-w64 GCC 16). Hit a GCC 16 issue (implicit
+   `<cstdint>` dropped) → worked around with a cross file that force-includes
+   `<cstdint>`.
+3. Build succeeded, but **vanilla DXVK couldn't create a D3D11 device** on
+   BridgePlay's MoltenVK (every feature level failed) — because it lacks
+   BridgePlay's private macOS patches. Launch crashed.
+4. **Pivot to binary patching**: dissect BridgePlay's stock `d3d11.dll` (it still
+   has a COFF symbol table!), find the target function via disassembly, patch two
+   byte-sites:
+   - NOP the transform-feedback error branch.
+   - Force `moduleInfo.xfb = null`.
+   This was clean and **mechanically worked** (patched DLL loaded, device created,
+   game rendered).
 
-**Tapi game tetap crash di scene yang sama.** Alamat crash nyaris identik
-(`761BC94E` / `761BCA29`). Itu petunjuk besar yang sempat terlewat: kalau patch
-grafis nggak menggeser titik crash sama sekali, mungkin crash-nya bukan di grafis.
+**But the game still crashed at the same scene.** The crash address was nearly
+identical (`761BC94E` / `761BCA29`). That was a big clue that got missed at the
+time: if a graphics patch doesn't move the crash at all, maybe the crash isn't in
+graphics.
 
-## Babak 4 — Breakthrough: ambil module map
+## Act 4 — Breakthrough: take the module map
 
-Daripada terus menebak dari baris log pertama yang mencurigakan, akhirnya ambil
-**backtrace yang sebenarnya** lewat module map Wine:
+Instead of continuing to guess from the first suspicious log line, finally take
+an actual **backtrace** via Wine's module map:
 
-- Suntik `WINEDEBUG=+loaddll` — lewat **Steam Launch Options**
-  (`WINEDEBUG=+loaddll %command%`), karena BridgePlay regenerate launcher-nya tiap
-  launch sehingga edit file launcher ketimpa.
-- Dari log, petakan alamat fault `0x761BC94E` ke modul yang ke-load:
+- Inject `WINEDEBUG=+loaddll` — through **Steam Launch Options**
+  (`WINEDEBUG=+loaddll %command%`), because BridgePlay regenerates its launcher on
+  every launch, so editing the launcher file gets overwritten.
+- From the log, map the fault address `0x761BC94E` to the loaded module:
 
-  | Modul | Base |
+  | Module | Base |
   |---|---|
-  | `Mware.dll` (engine game) | `0x10000000` |
+  | `Mware.dll` (game engine) | `0x10000000` |
   | `d3d11.dll` (DXVK) | `0x7A6C0000` |
-  | **`xaudio2_7.dll`** | **`0x761b0000`** ← mencakup `0x761BC94E` |
+  | **`xaudio2_7.dll`** | **`0x761b0000`** ← covers `0x761BC94E` |
 
-- Disasm `xaudio2_7.dll` di RVA `0xC94E` / `0xCA29`:
+- Disassemble `xaudio2_7.dll` at RVA `0xC94E` / `0xCA29`:
   ```
   1000c94e:  fstp DWORD PTR [ebx+0x4]      ; store float sample
   1000ca29:  fstp DWORD PTR [ebx+eax*4]    ; store float sample
   ```
-  Keduanya **penulisan sampel float ke buffer** `[ebx+...]`.
-- Simbol fungsinya: **`FAudio_INTERNAL_Convert_S16_To_F32_SSE2`**.
+  Both are **float-sample writes** into a buffer `[ebx+...]`.
+- The function symbol: **`FAudio_INTERNAL_Convert_S16_To_F32_SSE2`**.
 
-**Akar crash yang sebenarnya:** XAudio2 di Wine diimplementasikan oleh **FAudio**
-(reimplementasi open-source). Rutin konversi sampel 16-bit→float32-nya memproses
-mundur dari ujung buffer; saat `count` sampel melebihi kapasitas buffer tujuan,
-penulisan pertama sudah melewati ujung → **write page fault**. Scene "God"
-memicu pemutaran audio (kemungkinan trek audio movie ASF/WMV lewat gstreamer →
-FAudio) dengan ketidakcocokan ukuran buffer.
+**The real root cause:** XAudio2 on Wine is implemented by **FAudio** (an
+open-source reimplementation). Its 16-bit→float32 sample-conversion routine writes
+out `count` floats; when `count` exceeds the destination buffer's capacity, the
+very first write is already past the end → **write page fault**. The "Call God"
+scene triggers audio playback with a buffer-size mismatch.
 
-> "Transform feedback" cuma peringatan non-fatal yang di-handle DXVK sendiri —
-> game tidak pernah crash karenanya. Seluruh Babak 3 menembak hal yang salah.
+> "Transform feedback" was only a non-fatal warning DXVK handles itself — the
+> game never crashed because of it. All of Act 3 was aimed at the wrong thing.
 
-## Babak 5 — Coba XAudio2 asli Microsoft
+## Act 5 — Try genuine Microsoft XAudio2 (first attempt)
 
-Logika: kalau bug-nya di FAudio, pakai XAudio2 asli Microsoft.
+Logic: if the bug is in FAudio, use Microsoft's real XAudio2.
 
-- Download **DirectX End-User Runtime June 2010** (redist resmi MS), extract
-  `xaudio2_7.dll` 32-bit asli, taruh di folder game.
-- Override: `WINEDLLOVERRIDES="xaudio2_7=n"` (native) lewat Steam Launch Options.
-- Hasil: override **berhasil** (native ke-load, bukan builtin lagi), tapi muncul:
+- Download the **DirectX End-User Runtime June 2010** (official MS redist),
+  extract the original 32-bit `xaudio2_7.dll`, put it in the game folder.
+- Override: `WINEDLLOVERRIDES="xaudio2_7=n"` (native) via Steam Launch Options.
+- Result: the override **worked** (native loaded instead of builtin), but:
   ```
   XAudio2 failed to initialize.
   ```
-  XAudio2 asli butuh stack audio Windows beneran; di bawah Wine dia nggak bisa
-  inisialisasi endpoint audio. Jadi native menukar "crash" dengan "nggak ada audio
-  sama sekali" — belum menang. Override di-revert.
+  A lone native XAudio2 needs a real Windows audio stack; under Wine, on its own,
+  it couldn't initialize an audio endpoint. So native traded "crash" for "no audio
+  at all" — not a win yet. Override reverted.
 
-## Status sekarang
+  (This is the part Act 8 gets right: installing the **full XACT set** — not just
+  xaudio2_7 — is what lets it initialize.)
 
-- **Game jalan di Mac** (BridgePlay, FAudio builtin), audio normal di seluruh game,
-  **kecuali crash di scene "God"** karena bug overflow konversi sampel FAudio.
-- Akar masalah sudah **tepat & sempit**: `FAudio_INTERNAL_Convert_S16_To_F32`
-  nulis melewati buffer tujuan untuk audio tertentu di scene itu.
+## Act 6 — Obsession, tearing the game data open, and two suspects that died (2026-12-07)
 
-## Arah yang realistis ke depan
+What kicked off this act: the question "people port all kinds of things with AI
+(Bun Zig→Rust, White Album 2 Mobile with Codex), surely Totono is doable?" The
+research corrected a few assumptions, then led to actually tearing the game data
+open.
 
-1. **FAudio versi lebih baru** — bug ini di library open-source yang aktif;
-   runtime yang lebih baru (engine CrossOver lebih baru, Whisky, atau BridgePlay
-   update) mungkin sudah memperbaikinya. Risiko: ABI PE↔unixlib antar-versi Wine.
-2. **Patch/guard FAudio sendiri** — titik crash sudah diketahui persis, tapi loop
-   SSE2/FPU ini butuh tahu kapasitas buffer tujuan buat clamp yang aman; belum ada
-   bound yang bisa dipakai tanpa menebak. Risiko audio rusak.
-3. **Lapor upstream FAudio** dengan repro presisi (fungsi + konteks scene).
-4. **Pragmatis:** mainkan seluruh game di Mac; khusus scene "God" pakai Windows VM
-   (software/WARP) — satu scene saja.
+### Research lesson: why "porting with AI" projects actually work
+- Bloodborne PC ports & game decomps (Ocarina of Time ~2 years) are **human work**,
+  reverse engineering — **not AI magic**.
+- The ones that succeeded with AI (Bun, Google's 500M-line migration, Microsoft)
+  all share **one thing: an automated oracle** (a test suite / compiler) that can
+  say "right/wrong" thousands of times. AI is powerful because it can guess
+  10,000× **and have something check it**.
+- **White Album 2 Mobile** (the repo that triggered this) turned out to **rewrite
+  the engine in Godot** (not patch Wine), standing **on top of an existing Godot
+  port** (dorakyuraduang) + ~40 tests. Codex is one line in the credits. It did
+  **not** reverse-engineer the Leaf engine from scratch.
+- For Totono: the engine is **Mware (Nitroplus)**, and there is **no**
+  reimplementation foundation like that. A "WA2-style port" = reverse-engineer the
+  VM + renderer + audio from zero = a multi-person, multi-year project. Not a skill
+  gap; **the starting point is a different canyon.**
 
-## Pelajaran utama
+### A real breakthrough: the game data is now 100% open on the Mac
+- Archive format = **NPK3** (confirmed from each `.npk` header).
+- From a community tool's source (`marcussacana/MwareStuff`) came the **full format
+  spec + AES-256 key** for Totono Steam.
+- Wrote a **clean-room NPK3 extractor + repacker** in Python (per-blob
+  AES-256-CBC + per-segment zstd) — **without running any Windows tool.**
+- Proven correct via a **round-trip oracle**: repack → re-extract → **6349/6350
+  files byte-identical** when one file is replaced. The repacker is surgical (other
+  files copied as ciphertext verbatim).
+- Result: `sound.npk` (379 files: bgm + se) & `voice.npk` (6350 voices) fully open,
+  zero decode errors. A **permanent capability** — Totono data can be unpacked /
+  repacked at any time.
 
-> **Ambil backtrace/module map SEBELUM menebak dari log.** Baris log paling
-> mencurigakan ("transform feedback not supported") bukan penyebab crash. Satu
-> perintah `WINEDEBUG=+loaddll` menyelesaikan apa yang berhari-hari gagal
-> dipecahkan oleh teori GPU. Kompleksitas ≠ penyebab; ukur dulu, baru patch.
+### Suspect #1 (DEAD): the single stereo clip
+- Probe every audio file's format: of **6350 voices, all mono except ONE stereo** —
+  `media/voice/a22/1100010a01se.ogg` (also the only one with an `se` suffix). A
+  double anomaly.
+- Hypothesis: a stereo clip on a normally-mono path → channel mismatch → conversion
+  overflow.
+- Action: re-encode to mono (oggenc), repack `voice.npk`, deploy.
+- **Result: still crashes, same address `761BCA29`.** → The bug is **not in the
+  audio file's content/format.**
 
----
+### Suspect #2 (DEAD): decode buffer lacks headroom
+- Read FAudio source: `FAudio_INTERNAL_Convert_S16_To_F32_SSE2(src, dst, len)`
+  writes **exactly `len` floats with no capacity check**. `dst =
+  audio->decoded_audio`, allocated `decodeSamples × 4` bytes in
+  `resize_decoded_audio_buffer`.
+- Guessed overflow cause: `toDecode` grows because of **resample / frequency-ratio
+  > 1** (pitched SE) and/or a **+2-frame tail decode** — either could write past
+  the end.
+- `xaudio2_7.dll` turned out to **have full symbols** → **1-byte binary patch**:
+  `shl $0x2` → `shl $0x4` in `resize_decoded_audio_buffer` (allocate the decode
+  buffer **4×**, clip-agnostic, zero artifacts). Installed into 3 copies of the
+  32-bit DLL (runner, engine, prefix `syswow64`).
+- **Result: still crashes.** → A 4× buffer doesn't help.
 
-### Catatan: README.md sudah usang
+### Status after Act 6
+- All patches **reverted**, system clean (md5 of `voice.npk`, `Mware.dll`,
+  `xaudio2_7.dll` back to original). No regressions.
+- **Certain:** the crash is still `FAudio_INTERNAL_Convert_S16_To_F32_SSE2` @
+  `761BCA29` — a write overflow during S16→F32 conversion. Not graphics, not CG,
+  not the engine, not clip content.
+- **Unsolved:** the exact *sizing* cause. The fact that **4× buffer still failed**
+  weakens the "just a little short" theory — it smells like the requested `len` is
+  **badly wrong** (not just a few frames over), or the loaded DLL isn't the patched
+  one (not yet confirmed via `+loaddll` which of the 3 copies loads), or `dst` is
+  on a different conversion path.
 
-`README.md` di repo ini ditulis saat masih menganut hipotesis transform feedback.
-Kesimpulannya **salah** — crash-nya audio (FAudio), bukan geometry shader. Patch
-DXVK (`patches/`, `patch-dll.py`, `build.sh`) tetap menarik secara teknik sebagai
-latihan binary-patching, tapi **tidak relevan** dengan crash ini. README perlu
-diperbarui / diberi catatan.
-
----
-
-## Babak 6 — Obsesi, data game dibongkar, dan dua tersangka yang gugur (2026-12-07)
-
-Pemicu babak ini: pertanyaan "orang bisa porting macam-macam pakai AI (Bun Zig→Rust,
-White Album 2 Mobile pakai Codex), masa Totono nggak bisa?" Risetnya meluruskan
-beberapa hal, lalu berujung pada pembongkaran data game yang sesungguhnya.
-
-### Pelajaran riset: kenapa proyek "porting pakai AI" itu bisa
-- Bloodborne PC port & decomp game (Ocarina of Time ~2 tahun) itu **kerja manusia**,
-  reverse-engineering, **bukan sihir AI**.
-- Yang sukses pakai AI (Bun, migrasi Google 500jt baris, Microsoft) semuanya punya
-  **satu hal sama: oracle otomatis** (test suite / compiler) yang bisa bilang
-  "benar/salah" ribuan kali. AI kuat karena bisa nebak 10.000× **dan ada yang ngecek**.
-- **White Album 2 Mobile** (repo yang jadi pemicu) ternyata **nulis ulang engine di
-  Godot** (bukan nambal Wine), dan **berdiri di atas port Godot yang sudah ada**
-  (dorakyuraduang) + punya **~40 test**. Codex cuma 1 baris di credits. Dia **nggak**
-  reverse-engineer engine Leaf dari nol.
-- Untuk Totono: engine **Mware (Nitroplus)**, dan **nggak ada** fondasi reimplement
-  seperti itu. "Port ala WA2" = reverse-engineer VM + renderer + audio dari nol =
-  proyek multi-orang multi-tahun. Bukan karena skill kurang; **start-point-nya beda jurang.**
-
-### Terobosan nyata: data game sekarang 100% terbuka di Mac
-- Format arsip game = **NPK3** (terkonfirmasi dari header tiap `.npk`).
-- Dari source tool komunitas (`marcussacana/MwareStuff`) didapat **spec format penuh +
-  AES-256-key** untuk Totono Steam.
-- **Ditulis extractor + repacker NPK3 clean-room sendiri di Python** (AES-256-CBC per-blob
-  + zstd per segmen) — **tanpa menjalankan tool Windows apa pun.**
-- Terbukti benar lewat **round-trip oracle**: repack → ekstrak ulang → **6349/6350 file
-  byte-identik** saat satu file diganti. Repacker bersifat bedah-presisi (file lain
-  disalin ciphertext apa adanya).
-- Hasil: `sound.npk` (379 file: bgm + se) & `voice.npk` (6350 voice) terbuka penuh,
-  nol error decode. **Kapabilitas permanen** — bisa bongkar/kemas ulang data Totono kapan saja.
-
-### Tersangka #1 (GUGUR): klip stereo tunggal
-- Probe format semua audio: dari **6350 voice yang semuanya mono**, cuma **SATU stereo**
-  — `media/voice/a22/1100010a01se.ogg` (juga satu-satunya ber-suffix `se`). Anomali ganda.
-- Hipotesis: klip stereo di jalur yang kebiasaannya mono → ketidakcocokan channel →
-  overflow konversi.
-- Aksi: re-encode ke mono (oggenc), repack `voice.npk`, deploy.
-- **Hasil: masih crash, alamat identik `761BCA29`.** → Bug **bukan di isi/format file audio.**
-
-### Tersangka #2 (GUGUR): buffer decode kekurangan headroom
-- Baca source FAudio: `FAudio_INTERNAL_Convert_S16_To_F32_SSE2(src, dst, len)` nulis
-  **tepat `len` float tanpa cek kapasitas**. `dst = audio->decoded_audio`, dialokasi
-  `decodeSamples × 4` byte di `resize_decoded_audio_buffer`.
-- Dugaan sebab luber: `toDecode` membesar karena **resample/frequency-ratio > 1**
-  (SE di-pitch) dan/atau **tail-decode +2 frame** — keduanya bisa nulis lewat ujung.
-- `xaudio2_7.dll` ternyata **punya symbol lengkap** → **binary-patch 1 byte**:
-  `shl $0x2` → `shl $0x4` di `resize_decoded_audio_buffer` (alokasi buffer decode **4×**,
-  clip-agnostic, nol artifact). Dipasang di 3 salinan 32-bit (runner, engine, prefix `syswow64`).
-- **Hasil: masih crash.** → Buffer 4× nggak nolong.
-
-### Status setelah Babak 6
-- Semua patch **sudah di-revert**, sistem bersih (md5 `voice.npk`, `Mware.dll`,
-  `xaudio2_7.dll` kembali ke aslinya). Tidak ada regresi.
-- **Yang pasti:** crash tetap `FAudio_INTERNAL_Convert_S16_To_F32_SSE2` @ `761BCA29` —
-  overflow tulis saat konversi S16→F32. Bukan grafis, bukan CG, bukan engine, bukan isi klip.
-- **Yang belum terpecahkan:** *sebab sizing* persisnya. Fakta bahwa **4× buffer tetap
-  gagal** melemahkan teori "kurang bantal sedikit" — baunya `len` yang diminta bernilai
-  **salah besar** (bukan cuma lebih beberapa frame), atau DLL yang ter-load bukan yang
-  dipatch (belum dikonfirmasi via `+loaddll` path mana dari 3 salinan), atau `dst` di
-  jalur konversi yang lain.
-
-### Arah berikutnya (kalau dilanjut nanti)
-1. **Instrumentasi runtime** = jalan yang bener sekarang: build FAudio yang nge-log
-   `len`, kapasitas `dst`, `nChannels`, `freqRatio` tepat sebelum fault → lihat angka
-   salahnya di mana. Ini proyek build Wine beneran, bukan tebakan lagi.
-2. **Konfirmasi DLL yang ter-load** via `WINEDEBUG=+loaddll` (log-nya nunjukin path) —
-   mastiin patch kena di salinan yang benar sebelum menyimpulkan patch gagal.
-3. Pragmatis: tetap **tamat via VM** (Mware + XAudio2 Windows asli, tanpa bug FAudio).
-
-### Pelajaran Babak 6
-> **Tes membunuh hipotesis, dan itu kemajuan.** Dua tebakan yang "masuk akal banget"
-> (klip stereo, buffer kurang bantal) dua-duanya gugur di game — tapi tiap kegagalan
-> mempersempit ruang. Membangun **oracle dulu** (round-trip NPK3) sebelum percaya ke
-> tool adalah pola yang sama yang bikin proyek AI skala besar berhasil. Yang belum ada
-> di sini justru oracle untuk bug-nya sendiri: tanpa log runtime, kita masih setengah menebak.
+### Act 6 lesson
+> **Tests kill hypotheses, and that's progress.** Two very plausible guesses (the
+> stereo clip, the under-sized buffer) both died in-game — but each failure narrows
+> the space. Building the **oracle first** (NPK3 round-trip) before trusting the
+> tool is the same pattern that makes large-scale AI projects work. What's still
+> missing here is an oracle for the bug itself: without a runtime log, we're still
+> half-guessing.
 
 ---
 
-## Babak 7 — Diagnosa hemat: baca log + script, bukan buka game (2026-12-07)
+## Act 7 — Cheap diagnosis: read logs + scripts, don't open the game (2026-12-07)
 
-Setelah patch buffer 4× gagal, ganti strategi: **ukur tanpa menebak**, dan **tanpa
-buka game sama sekali** (hemat siklus tes). Semua temuan di bawah murni dari log Wine,
-ekstraksi arsip, dan pembacaan script.
+After the 4× buffer patch failed, change strategy: **measure without guessing**,
+and **without opening the game at all** (save test cycles). Every finding below is
+purely from Wine logs, archive extraction, and reading scripts.
 
-### Tools yang dibangun & disimpan (`tools/`)
-Supaya nggak hilang (scratchpad sesi non-persisten), tool clean-room disimpan di repo:
-- **`tools/npk3.py`** — extractor NPK3 (AES-256-CBC/PKCS7 + zstd). Key Steam terverifikasi.
-- **`tools/npk3_repack.py`** — repacker bedah-presisi (ganti 1 file, sisanya ciphertext
-  apa adanya). Terbukti via round-trip (ekstrak-ulang byte-identik).
-- **`tools/README.md`** — setup venv, format NPK3, key, dan **peta arsip** lengkap.
+### Tools built & kept (`tools/`)
+So they don't get lost (the session scratchpad is non-persistent), the clean-room
+tools live in the repo:
+- **`tools/npk3.py`** — NPK3 extractor (AES-256-CBC/PKCS7 + zstd). Steam key verified.
+- **`tools/npk3_repack.py`** — surgical repacker (replace 1 file, rest copied as
+  ciphertext verbatim). Proven via round-trip (re-extracts byte-identical).
+- **`tools/README.md`** — venv setup, NPK3 format, keys, and the full **archive map**.
 
-### Step A — log `+loaddll`: DLL yang benar + pemicu sebenarnya
-Dari `.../bridgeplay/launchers/1293820/bridgeplay-wine.log`:
-- DLL yang ke-load: `C:\windows\system32\xaudio2_7.dll @ 761B0000: **builtin**` — yaitu
-  dari wine lib `i386-windows` (yang **memang kita patch**). Jadi lokasi patch benar.
-- **Temuan besar:** tepat sebelum crash, thread lain **menghajar pipeline media**:
-  `winegstreamer`, `quartz` (DirectShow), `msdmo`, `mfplat`, `winedmo`, dan
-  `dmo:video_processor_Get{Output,Input}Status` berulang-ulang. → **ada pemutaran VIDEO**
-  pas scene itu. Ini petunjuk yang hilang di babak-babak sebelumnya.
+### Step A — the `+loaddll` log: the right DLL + the real trigger
+From `.../bridgeplay/launchers/1293820/bridgeplay-wine.log`:
+- Loaded DLL: `C:\windows\system32\xaudio2_7.dll @ 761B0000: **builtin**` — i.e.
+  from the wine `i386-windows` lib (the one **we did patch**). So the patch
+  location was right.
+- **Big finding:** right before the crash, another thread **hammers the media
+  pipeline**: `winegstreamer`, `quartz` (DirectShow), `msdmo`, `mfplat`,
+  `winedmo`, and repeated `dmo:video_processor_Get{Output,Input}Status`. → there's
+  **VIDEO playback** during this scene. A clue missed in earlier acts.
 
-### Output ekstraksi — ternyata ADA movie (klaim lama salah)
-`dx.npk` (411 MB) = **14 file `.wmv`** (lihat peta di `tools/README.md`). Dua di antaranya
-**WMA Pro @ 440 kbps** (`mv_bl`, `mv_bs`) — tapi lewat identifikasi frame + referensi
-script, keduanya ternyata **movie layar TITLE** ("debug console" meta), **bukan scene God**.
-`mv_36ek60l`/`mv_n8gk60l` = movie ED lagu per-heroine.
+### Output of extraction — there ARE movies (an earlier claim was wrong)
+`dx.npk` (411 MB) = **14 `.wmv` files** (see the map in `tools/README.md`). Two of
+them are **WMA Pro @ 440 kbps** (`mv_bl`, `mv_bs`) — but by frame identification +
+script references, both are **TITLE-screen** movies ("debug console" meta), **not**
+the God scene. `mv_36ek60l`/`mv_n8gk60l` are the per-heroine ED-song movies.
 
-### Pin scene God via SCRIPT (bukan guide)
-Ekstrak `script.npk` (1459 `.nut` Squirrel). Grep `-a` (file biner) ketemu script scene
-**"Call God" = `media/script/nut/z9101.nut`** (cocok Phase 8 di walkthrough komunitas,
-pilihan *Stop her / Let her do it*). Urutan audio-visual-nya, apa adanya dari string script:
+### Pin the God scene via SCRIPT (not a walkthrough)
+Extract `script.npk` (1459 Squirrel `.nut` files). `grep -a` (binary files) finds
+the **"Call God" scene script = `media/script/nut/z9101.nut`** (matches Phase 8 in
+the community walkthrough, the *Stop her / Let her do it* choice). Its
+audio-visual sequence, straight from the script strings:
 - `CreateSE SE01` + `MusicStart` (bgm)
-- `cg/data/noize_01_00_0.png` + `Scale` + **`Shake`** (efek distorsi)
-- `CreateOPMovieSPvol dx/mv_z01.wmv` — **video VC1, TANPA track audio**
-- **`CreateVOICESE`** muter **dua voice barengan**: pasangan `z90/…` + `z91/…`
-  (suara Aoi digandakan), banyak klip berurutan (`0100010a02`, `1100010a02`, …).
+- `cg/data/noize_01_00_0.png` + `Scale` + **`Shake`** (distortion effect)
+- `CreateOPMovieSPvol dx/mv_z01.wmv` — **VC1 video, NO audio track**
+- **`CreateVOICESE`** plays **two voices at once**: a `z90/…` + `z91/…` pair
+  (Aoi's voice doubled), many sequential clips (`0100010a02`, `1100010a02`, …).
 
-### Probe klip scene God
-120 klip `z90/`+`z91/` → **semua mono 44100 normal, nol outlier format**. Tidak ada
-file "jahat". Patch 18+ (`_base.npk`) juga **tidak** menambah movie atau klip `se`.
+### Probe the God-scene clips
+120 `z90/`+`z91/` clips → **all mono 44100, normal, zero format outliers**. No
+"evil" file. The 18+ patch (`_base.npk`) also **doesn't** add any movie or `se` clip.
 
-### Vonis Babak 7 (berbasis data)
-Crash **bukan** disebabkan file tertentu. Yang terjadi: scene God memutar **dua voice
-serempak + SE + BGM + efek**, sambil **decode video VC1 berat** — dan di bawah beban/konfig
-playback itu, sizing buffer FAudio meleset. **Ini bug saat PLAYBACK, file-agnostic.**
+### Act 7 verdict (data-driven)
+The crash is **not** caused by a specific file. What happens: the God scene plays
+**two voices simultaneously + SE + BGM + effects**, while **decoding heavy VC1
+video** — and under that playback load/config, FAudio sizes a buffer wrong. **This
+is a PLAYBACK-time, file-agnostic bug.**
 
-Konsekuensi penting (jawaban "bisa nggak di-mute/skip filenya?"):
-> **Tidak.** Overflow terjadi saat decode per-quantum, ditentukan **parameter cara main**
-> (ratio/pitch + mixing banyak voice), bukan isi/panjang file. Klip silent/pendek pun
-> di-decode dengan cara sama → tetap luber di quantum pertama. Mengganti byte ogg/wmv
-> tidak menyentuh penyebab. Satu-satunya pengungkit "data-side" yang nyata adalah
-> **SCRIPT** (`z9101.nut`) yang memutuskan *bagaimana* audio dimainkan — tapi itu edit
-> bytecode Squirrel (lebih berat & berisiko).
+Important consequence (answering "can't we just mute/skip the file?"):
+> **No.** The overflow happens during per-quantum decode, determined by the
+> *playback parameters* (ratio/pitch + mixing many voices), not by file
+> content/length. Even a silent/short clip is decoded the same way → still overflows
+> on the first quantum. Swapping ogg/wmv bytes doesn't touch the cause. The only
+> real "data-side" lever is the **SCRIPT** (`z9101.nut`) that decides *how* the
+> audio is played — but that's Squirrel bytecode editing (heavier & riskier).
 
-### Opsi tersisa (jujur, dengan peluang)
-| Opsi | Effort | Peluang |
+### Options left (honest, with odds)
+| Option | Effort | Odds |
 |---|---|---|
-| Edit script `z9101.nut` (neuter/skip VOICESE doubled) | sedang–tinggi | ~35% |
-| Binary-patch clamp `FAudio_INTERNAL_DecodeBuffers` (cegah tulis lewat buffer) | sedang | ~40% |
-| Tutup ke VM (tamat via XAudio2 Windows asli) | nol | 100% playable |
+| Edit script `z9101.nut` (neuter/skip the doubled VOICESE) | medium–high | ~35% |
+| Binary-patch a clamp in `FAudio_INTERNAL_DecodeBuffers` (prevent the over-write) | medium | ~40% |
+| Fall back to a VM (finish via real Windows XAudio2) | zero | 100% playable |
 
-### Angka teknis untuk referensi (xaudio2_7.dll, i386 builtin, base 0x10000000)
-- `FAudio_INTERNAL_Convert_S16_To_F32_SSE2` @ RVA `0xC900` (fault site `761BC94E`/`761BCA29`)
-- `resize_decoded_audio_buffer` @ RVA `0x1F840`; alokasi = `decodeSamples<<2` byte
-  (pola `89 43 68 c1 e0 02 …` di file-offset `0x1F873`; patch gagal: `02`→`04` di `0x1F878`)
-- `FAudio_INTERNAL_DecodeBuffers`, `FAudio_INTERNAL_DecodePCM16` — call path konversi
+### Technical numbers for reference (xaudio2_7.dll, i386 builtin, base 0x10000000)
+- `FAudio_INTERNAL_Convert_S16_To_F32_SSE2` @ RVA `0xC900` (fault site
+  `761BC94E`/`761BCA29`)
+- `resize_decoded_audio_buffer` @ RVA `0x1F840`; allocation = `decodeSamples<<2`
+  bytes (pattern `89 43 68 c1 e0 02 …` at file-offset `0x1F873`; failed patch:
+  `02`→`04` at `0x1F878`)
+- `FAudio_INTERNAL_DecodeBuffers`, `FAudio_INTERNAL_DecodePCM16` — the conversion
+  call path
 
-### Pelajaran Babak 7
-> **Log + script = oracle murah.** Tanpa satu pun buka game, kita: mastiin DLL yang benar,
-> menemukan pipeline video yang terlewat, membongkar seluruh arsip, dan memaku scene
-> crash sampai level pemanggilan audio. Hasilnya bukan yang diharap (jalur file-swap mati),
-> tapi vonisnya solid dan berbasis bukti — bukan tebakan. "Hemat" di sini artinya ngukur
-> dulu dari artefak yang sudah ada sebelum minta effort (tes game / build).
+### Act 7 lesson
+> **Logs + scripts = a cheap oracle.** Without opening the game once, we: confirmed
+> the right DLL, found the missed video pipeline, tore every archive open, and
+> pinned the crash scene down to the audio-call level. The result wasn't what we
+> hoped (the file-swap route is dead), but the verdict is solid and evidence-based,
+> not a guess. "Cheap" here means measuring from existing artifacts before spending
+> effort (game tests / builds).
+
+---
+
+## Act 8 — SOLVED ✅ (genuine Microsoft XAudio2 replaces FAudio)
+
+**The Call God scene PASSES. The crash is gone entirely.** After every patch
+failed in Acts 6–7, the answer wasn't to *patch* FAudio — it was to **take it off
+the audio path** and use real Microsoft XAudio2 (exactly what the Linux community
+does: `winetricks xact`).
+
+### Why every earlier patch failed but this worked
+The stereo→mono, 4× buffer-alloc, and DecodeBuffers-clamp patches **all still went
+through FAudio** — they only patched the buggy code. The Act 7 verdict was right
+(the crash is FAudio, playback-side, file-agnostic), so replacing the **XAudio2
+implementation** nullifies the bug directly: FAudio is no longer called, native MS
+XAudio2 does its mixing in-process and outputs through mmdevapi/WASAPI → CoreAudio
+(the same path that already makes BGM audible).
+
+This is also why Act 5 failed and this didn't: Act 5 overrode a lone `xaudio2_7`.
+Act 8 installs the **full XACT set**, which actually initializes.
+
+### `winetricks xact` hangs → install manually
+`winetricks --unattended xact` **hangs** on CrossOver's wine (idle at 0% CPU, no
+wine process, output stuck before "Executing"; CrossOver's wineboot/socket isn't
+compatible). So it was done manually — exactly what winetricks does, but
+controlled:
+
+1. Installer source: `~/Downloads/directx_Jun2010_redist.exe` (100275120 B; the
+   full file, not the 25.7 MB partial that was in the winetricks cache). SHA-256
+   `053f76dc…c73b`.
+2. `cabextract` the exe → inner cabs; then extract the **x86** cabs:
+   - `Jun2010_XACT_x86.cab`  → `xactengine3_7.dll` (239960 B)
+   - `Jun2010_XAudio_x86.cab` → `XAudio2_7.dll` (527192 B, Jun 2 2010), `XAPOFX1_5.dll` (74072 B)
+   - `Feb2010_X3DAudio_x86.cab` → `X3DAudio1_7.dll` (22360 B, Feb 4 2010)
+3. Copy all four into `…/compatdata/1293820/pfx/drive_c/windows/syswow64/`
+   (lowercase names). The old builtin FAudio (`xaudio2_7.dll`, 619008 B) is backed
+   up → `xaudio2_7.dll.faudio-builtin`.
+4. Set overrides via `wine reg add HKCU\Software\Wine\DllOverrides` for
+   `xaudio2_7`, `xactengine3_7`, `x3daudio1_7`, `xapofx1_5` = `native,builtin`
+   (verified). (Note: `timeout` doesn't exist on macOS — run `wine` directly; it
+   doesn't hang standalone.)
+
+This is what [`fix/apply-xaudio2-fix.sh`](fix/apply-xaudio2-fix.sh) automates.
+
+### The fix in short (reproducible)
+```
+PFX=".../Steam/steamapps/compatdata/1293820/pfx"
+SW="$PFX/drive_c/windows/syswow64"
+# 1. cabextract directx_Jun2010_redist.exe; extract Jun2010_X{ACT,Audio}_x86 + Feb2010_X3DAudio_x86
+# 2. cp native xaudio2_7/xactengine3_7/x3daudio1_7/xapofx1_5 -> $SW  (back up FAudio first)
+# 3. wine reg add: all four DLLs = native,builtin
+```
+The overrides are stored in the prefix's `user.reg` → read automatically on launch
+via BridgePlay/Steam.
+
+### Rollback (if needed)
+`cp $SW/xaudio2_7.dll.faudio-builtin $SW/xaudio2_7.dll` + remove the 4 DllOverrides
+(or just `fix/apply-xaudio2-fix.sh --revert`).
+
+### Act 8 lesson
+> **The right diagnosis ≠ the right patch.** The "FAudio playback-side" verdict
+> (Act 7) was correct, but 3 patches tried to fix code in the wrong place. Once the
+> problem was accepted as being in the *implementation* — not in the data, not in
+> one instruction — the solution became "swap the implementation," not "fix its
+> internals." Genuine MS XAudio2 was the way out.

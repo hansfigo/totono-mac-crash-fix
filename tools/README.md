@@ -1,7 +1,7 @@
 # Totono NPK3 tools (clean-room)
 
 Tools written while debugging the "Call God" scene crash (see `../JOURNEY.md`,
-Babak 6–7). They let you fully **extract** and surgically **repack** the game's
+Acts 6–7). They let you fully **extract** and surgically **repack** the game's
 `.npk` archives on macOS without running any Windows tool.
 
 ## Setup (isolated venv — archives are untrusted data)

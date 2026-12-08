@@ -101,6 +101,7 @@ engine (newer FAudio builds fix the overflow too). Details in `JOURNEY.md`.
 | [`tools/`](tools/) | Clean-room **NPK3** archive extractor + repacker (used to prove the crash was file-agnostic). Reusable on any Totono `.npk`. |
 | [`dxvk-gs-degradation/`](dxvk-gs-degradation/) | The earlier GPU theory (geometry-shader / transform-feedback). A wrong turn — kept for reference. |
 | [`JOURNEY.md`](JOURNEY.md) | The full debugging log, start to finish. |
+| [`writeup.md`](writeup.md) | The story — less about the bug, more about what fixing it with an AI agent actually took. |
 
 ## How it was found
 

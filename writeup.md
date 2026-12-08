@@ -36,8 +36,7 @@ smart. it will patch and patch and sound confident. my job was to not let it.
 more than once i cut it off. *stop fixing. just report.* when it ran something and
 the scene still died, i didn't want a new patch, i wanted the honest status. later
 in the project i caught it calling the game "running natively" when it absolutely
-was not (it's wine on rosetta, nothing native about it), and caught it calling my
-chip an M5 Pro when it's a base M5. small things. but if you let the small
+was not (it's wine on rosetta, nothing native about it). small thing. but if you let the small
 overclaims slide, you end up believing a story that isn't true, and you debug the
 wrong thing for days.
 

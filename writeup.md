@@ -1,57 +1,67 @@
-# i used an AI to fix a visual novel. the hard part was being too stubborn to stop.
+# i used an AI to fix a visual novel. the hard part was how i had to think, not what i had to know.
 
 this is not a story about an audio bug. the audio bug is in [the repo](README.md)
-if you want it. this is about what it actually looks like to fix something with an
-AI agent, because the fixing part was never the hard part. the not-quitting part was.
+if you want it. this is about how i actually work with an AI agent, because the AI
+knew more than me at every single technical step, and i still had to drive. i want
+to show you what driving looked like.
 
 i spent two nights getting **Totono** (You and Me and Her: A Love Story) to run on
-my M5 macbook. it's a windows-only visual novel running through wine running
-through rosetta, so it's held together with tape already. it ran fine for hours.
-except one scene crashed. every single time.
+my M5 macbook. windows-only game, running through wine, running through rosetta. it
+ran fine for hours. except one scene crashed. every single time.
 
 ![the crash dialog](assets/crash-dialog.png)
 
 same spot, same error, every attempt. the "Call God" scene, the one i actually
 cared about reaching.
 
-## i didn't do the smart parts
+## first decision: don't accept "it's too hard"
 
-let me be honest about the division of labor, because the honest version is the
-interesting one.
+i didn't open with "fix this." i opened by being annoyed. people port Bloodborne,
+rewrite editors in rust, get AI to migrate half of google. so my first question
+wasn't *how do i fix the crash*, it was *why can them and not me?*
 
-the AI (Claude, opus 4.8, not even the current model anymore) did the things that
-look impressive in a screenshot. it read disassembly. it reverse-engineered the
-game's encrypted archive format and wrote a clean-room extractor. it found the
-exact faulting CPU instruction. if you screenshotted any single moment of this, it
-would look like the machine was carrying me. and it mostly was.
+that question is the useful one. digging into it, the answer was boring and
+freeing: the AI-assisted projects that work all have an **oracle**, a test suite or
+a compiler that can tell the model "right or wrong" ten thousand times. the magic
+isn't the model. it's having something that checks the guessing.
 
-so what was i doing? i was the one deciding what to point it at. i was the one
-going "that doesn't make sense, try something else." i was the one refusing to
-accept the easy answer. that turned out to be the entire job.
+so i stopped treating this as "is this possible" and started treating it as "do i
+have a way to check each guess." different problem. one i could actually work.
 
-## we spent two days being confidently wrong
+## second decision: make the AI tell me the truth, not what i want to hear
 
-here's the part nobody tells you about working with AI on a hard problem. it will
-go very deep, very fast, on a wrong idea, if you let it.
+this is the part i think people get wrong with AI. it will happily make you feel
+smart. it will patch and patch and sound confident. my job was to not let it.
+
+more than once i cut it off. *stop fixing. just report.* when it ran something and
+the scene still died, i didn't want a new patch, i wanted the honest status. later
+in the project i caught it calling the game "running natively" when it absolutely
+was not (it's wine on rosetta, nothing native about it), and caught it calling my
+chip an M5 Pro when it's a base M5. small things. but if you let the small
+overclaims slide, you end up believing a story that isn't true, and you debug the
+wrong thing for days.
+
+which is exactly what happened next.
+
+## the two days i was confidently wrong
 
 the scene logged `transform feedback not supported by device`. apple's metal GPU
-genuinely doesn't support that feature. so the theory was obvious and clean: it's
-a graphics bug. we chased it hard. we built an entire DXVK patch for it. binary
-patched a stock DLL. it worked, mechanically.
+genuinely lacks that feature. clean, obvious theory: it's a graphics bug. we chased
+it hard. built an entire DXVK patch. binary-patched a DLL. it worked, mechanically.
 
 the game crashed anyway. exact same address.
 
-the AI didn't catch that this meant the theory was dead. it was happy to keep
-refining the graphics fix. i was the one who had to sit back and go "wait. if we
-changed the graphics and the crash didn't move one byte, the crash was never in
-the graphics." that's not a technical skill. that's just paying attention and
-being annoyed enough to question the obvious answer.
+here's the decision that mattered, and it wasn't a technical one. the AI was ready
+to keep refining the graphics fix. i was the one who had to stop and go: if we
+changed the graphics and the crash didn't move one single byte, then the crash was
+never in the graphics. that's not knowledge. that's just refusing to stay married
+to an idea because i'd already spent two days on it.
 
-## the pivot was one command
+## then i stopped guessing and measured
 
-instead of guessing from the scariest line in the log, we took an actual measurement.
-one `WINEDEBUG=+loaddll` run. it mapped the crash address to a totally different
-place.
+instead of trusting the scariest line in the log, we took one real measurement. a
+single `WINEDEBUG=+loaddll` run mapped the crash address somewhere completely
+different.
 
 ```
 wine: Unhandled page fault on write access to 0EB04F4C at address 761BCA29
@@ -63,54 +73,66 @@ _FAudio_INTERNAL_Convert_S16_To_F32_SSE2:
     761bca2f:  jne    761bca20            ; loop
 ```
 
-not graphics. audio. the whole thing died on one float write, in wine's audio
-engine. two days of GPU theory, ended in minutes by actually measuring instead of
-theorizing. that lesson is the one i'll keep.
+not graphics. audio. two days of GPU theory ended in minutes, because i stopped
+theorizing and asked for a number. measure before you argue.
 
-## then it didn't work three more times
+## three fixes, three failures, 2am
 
-knowing the cause is not the same as fixing it. we had the right diagnosis and
-still threw three fixes at it that all failed. re-encoded the one weird audio clip.
-4x'd the buffer. clamped the write. deployed each one, launched the game, walked to
-the scene, watched it crash, reverted.
+knowing the cause is not fixing it. we had the right diagnosis and still threw
+three fixes that all failed. re-encoded the one weird audio clip. 4x'd the buffer.
+clamped the write. deploy, launch, walk to the scene, watch it crash, revert.
+three times.
 
-this is the part where you quit, normally. three good ideas, three dead ends, 2am.
-the reasonable move is "just run that one scene in a VM and move on."
+this is where you quit. three good ideas, three dead ends, middle of the night.
+the reasonable move was sitting right there: just run that one scene in a windows
+VM and move on with your life.
 
-i didn't want the reasonable move. i wanted it to run on my mac.
+i didn't want the reasonable move.
 
-## the fix was to stop fixing
+## the decision that actually won
 
-every patch so far had tried to repair the broken audio engine. the actual answer
-was to stop touching it and swap the whole thing out for microsoft's real xaudio2.
-no more buggy code on the path, so no more bug. one set of DLLs.
+this is the one i'm proud of, and it's still not a technical move. after everything
+failed, i didn't ask for a smarter patch. i asked a different question entirely:
+
+*what if we stop trying to fix this thing, and change what's running it? can we
+swap the wine version, or stop relying on bridgeplay altogether?*
+
+that reframe was the whole fix. up to that point every attempt tried to repair the
+broken audio engine. the moment the question changed from "how do i patch FAudio"
+to "why am i using FAudio at all," the answer was obvious: don't. rip it out,
+drop in microsoft's real xaudio2, done. no broken code on the path, no bug.
 
 ![the Call God scene, running on a mac](assets/call-god-scene.webp)
 
-it ran. 1am on a tuesday, two nights deep, and the scene i'd been stuck on just
-played.
+it ran. 1am on a tuesday, two nights deep, and the scene that beat me for days
+just played.
 
-## what this was actually about
+## so here's how i actually think
 
-if there's a takeaway it's this. the models can guess ten thousand times. they can
-read the disassembly you can't. but they don't want anything. they don't get
-annoyed that the obvious answer is wrong. they won't refuse the VM at 2am because
-refusing is beneath them.
+if you want the shape of it, it's not "i'm stubborn." it's more specific than that:
 
-you still have to be the idiot too stubborn to stop.
+- i don't accept the premise. "it's too hard" is a starting point, not an answer.
+- i make the tools tell me the truth, even the unflattering version, especially the
+  unflattering version.
+- i don't stay loyal to an idea just because i spent time on it. if the evidence
+  doesn't move, the idea is dead.
+- i measure instead of argue.
+- and when i'm fully stuck, i change the question instead of pushing harder on the
+  same one.
 
-that's the part that doesn't get automated yet. it's the Linus Torvalds trait,
-just pointed at a dating sim instead of a kernel. my contribution here wasn't being
-smart. the AI was smarter than me at every technical step. my contribution was not
-quitting, and noticing when we were wrong, and pivoting instead of pushing harder
-on a dead idea. turns out that's enough to be worth something.
+the AI was smarter than me at every technical step. it read the disassembly i
+couldn't, reverse-engineered the archives, found the exact instruction. but it
+never once wanted to keep going, never got annoyed that the obvious answer was
+wrong, never refused the VM at 2am. you still have to be the idiot too stubborn to
+stop. it's the Linus Torvalds trait, just pointed at a dating sim instead of a
+kernel. that part doesn't get automated yet, and i think it's the part worth having.
 
 ## the payoff
 
 ![Miyuki, finally](assets/miyuki-reunion.webp)
 
-this is why i did it. not the engineering. her, and the rest of them. a game i love,
-running native-ish on my own machine, past the wall that kept stopping me.
+this is why any of it happened. not the engineering. her, and the rest of them. a
+game i love, running on my own machine, past the wall that kept stopping me.
 
 ![28.5 hours](assets/steam-playtime.webp)
 
